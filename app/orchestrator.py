@@ -3,47 +3,77 @@
 Ход — один запрос абонента; оркестратор управляет запуском агентов и
 собирает события хода для фронтенда.
 
-TODO(агенты) — read-контур:
-  run_turn(session, message, emit):
-    1. session.trace_id = f"tr_{uuid.uuid4().hex[:12]}"
-    2. план: planner.build_planner() лениво → planner.next_plan →
-       planner.gate; отброшенные шаги — в session.trace;
-       событие {"type": "plan", "agents": [...], "dropped": [...]}.
-    3. plan.question без шагов → {"type": "reply", "text": question}.
-    4. запуск агентов по шагам (llm.run_agent с trace_id); после агентов —
-       редактор; событие {"type": "reply", "text", "sources"}
-       (sources — источники kb из tool-результатов).
-  Emit = Callable[[dict], Awaitable[None]].
-
-TODO(контракты) — карточка действия:
-  - в начале хода: cards.active(session) → cards.classify_answer(message):
-    «да» → execute_pending, «нет» → settle("rejected") + «отменяю»,
-    «оператор» → escalate, смена темы → обычный ход с живой карточкой;
-  - после агентов: свежая карточка → событие {"type": "card"} и ход
-    завершается (ждём подтверждение);
-  - execute_pending(session, card): settle("confirmed"), ключ
-    f"{action}:{pending_id}", idempotency.execute → вызов MCP execute_action
-    → человекочитаемый ответ (executed / duplicate / daily_limit / отказ).
-
-TODO(аудит) — аудит: audit.append на все исходы пути действия
-  (executed с before/after, duplicate_suppressed, rejected_by_user,
-  server_limit, escalated).
-
-TODO(права) — права: «да» → PEP: pep.confirm → pep.execute; при Deny —
-  человекочитаемый отказ по reason (session_limit, confirmation_expired,
-  card_not_prepared, pdp_unavailable).
-
-TODO(guardrail) — guardrail: input-проверка реплики до всего хода (unsafe →
-  отказ, запись в аудит); output-проверка ответа и карточки до показа;
-  недоступный сервис → session.guard_state["ok"] = False (fail-closed
-  для действий), чтение продолжается.
+TODO(контракты) — карточка действия (см. заготовку шага 3).
+TODO(аудит) — аудит (шаг 4).
+TODO(права) — права через PEP (шаги 5-6).
+TODO(guardrail) — guardrail (шаг 7).
 """
 from __future__ import annotations
 
+import json
+import uuid
 from collections.abc import Awaitable, Callable
+
+from app import editor as editor_mod
+from app import llm
+from app import planner as planner_mod
+from app import workers as workers_mod
 
 Emit = Callable[[dict], Awaitable[None]]
 
 
+def _kb_sources(runs: list) -> list[str]:
+    """Источники kb из tool-результатов — для события reply."""
+    sources: list[str] = []
+    for _, run in runs:
+        for call in run.get("tools", []):
+            if call.get("name") != "search_kb":
+                continue
+            try:
+                out = json.loads(call.get("output", "{}"))
+            except (TypeError, ValueError):
+                continue
+            for hit in out.get("results", []):
+                src = hit.get("source")
+                if src and src not in sources:
+                    sources.append(src)
+    return sources
+
+
 async def run_turn(session, message: str, emit: Emit) -> None:
-    raise NotImplementedError("TODO(агенты)")
+    session.trace_id = f"tr_{uuid.uuid4().hex[:12]}"
+
+    # 1. план + гейт
+    if session.planner is None:
+        session.planner = planner_mod.build_planner()
+    plan, session.thread = await planner_mod.next_plan(session.planner, session.thread, message)
+    kept, dropped = planner_mod.gate(plan)
+    for reason in dropped:
+        session.trace.append(reason)
+    await emit({"type": "plan", "agents": [s.agent for s in kept], "dropped": dropped})
+
+    # 2. уточняющий вопрос — без агентов и редактора
+    if not kept:
+        text = plan.question or "Уточните, пожалуйста, что именно вы хотите узнать?"
+        session.thread.append({"role": "assistant", "content": text})
+        await emit({"type": "reply", "text": text, "sources": []})
+        await emit({"type": "done"})
+        return
+
+    # 3. доменные агенты по шагам плана
+    built = workers_mod.build_workers(session, tuple(dict.fromkeys(s.agent for s in kept)))
+    runs = []
+    for step in kept:
+        run = await llm.run_agent(built[step.agent], step.task, trace_id=session.trace_id)
+        runs.append((step.agent, run))
+
+    # 4. редактор — единственный текст абоненту
+    reply_run = await llm.run_agent(
+        editor_mod.build_editor(session),
+        editor_mod.editor_task(message, runs),
+        trace_id=session.trace_id,
+    )
+    text = reply_run["report"]
+    session.thread.append({"role": "assistant", "content": text})
+    await emit({"type": "reply", "text": text, "sources": _kb_sources(runs)})
+    await emit({"type": "done"})
