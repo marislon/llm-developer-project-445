@@ -99,12 +99,12 @@ async def card_decision(pending_id: str, body: dict):
     card = cards.active(session)
     if card is None or card.pending_id != pending_id:
         return JSONResponse({"error": "карточка не найдена"}, status_code=404)
-    decision = body.get("decision")
-    if decision == "confirmed":
+    answer = body.get("answer")
+    if answer == "yes":
         text = await orchestrator.execute_pending(session, card)
-    elif decision == "rejected":
+    elif answer == "no":
         cards.settle(session, card, "rejected")
         text = "Отменено."
     else:
-        return JSONResponse({"error": "decision должен быть confirmed или rejected"}, status_code=400)
-    return {"ok": True, "reply": text}
+        return JSONResponse({"error": "answer должен быть yes или no"}, status_code=400)
+    return {"ok": True, "text": text}

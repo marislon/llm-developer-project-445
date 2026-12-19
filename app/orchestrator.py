@@ -48,6 +48,7 @@ async def execute_pending(session, card) -> str:
     if result.get("outcome") == "duplicate":
         return "Эта операция уже исполнена — повтор не выполнялся."
     cards.settle(session, card, "confirmed")
+    session.pending_card = card  # исполненная карточка живёт: повторное «да» отсекает идемпотентность
     return DONE_TEXT.get(card.action, "Готово.")
 
 
@@ -129,7 +130,7 @@ async def run_turn(session, message: str, emit: Emit) -> None:
     # 4. карточка, если агент её подготовил
     live = cards.active(session)
     if live is not None:
-        await emit({"type": "card", "pending_id": live.pending_id, **live.public_view(config.CARD_TTL_SEC)})
+        await emit({"type": "card", "pending_id": live.pending_id, "card": live.public_view(config.CARD_TTL_SEC)})
 
     # 5. редактор — единственный текст абоненту
     reply_run = await llm.run_agent(
