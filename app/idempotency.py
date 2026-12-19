@@ -1,14 +1,34 @@
-"""Идемпотентность исполнения на стороне оркестратора.
+"""Идемпотентность исполнения: ключ занят только успешным исходом.
 
-TODO(контракты): StoredResult(duplicate, result) и execute(key, sub, action, fn):
-  - ключ в таблице idempotency с результатом → StoredResult(duplicate=True,
-    сохранённый результат) — повтор не исполняет операцию второй раз;
-  - иначе исполнить fn(); неудачный исход (error в ответе) ключ не
-    занимает — сбой не должен запирать повторную попытку;
-  - успех → INSERT ... ON CONFLICT (key) DO NOTHING.
-
-Ключ в оркестраторе — f"{action}:{pending_id}": одно «да» — одна операция.
-Для смены тарифа дедупликация есть и на стороне биллинга — два барьера;
-для услуг и контактов этот слой единственный.
+Таблица idempotency (db/000_init.sql) общая с бизнес-моками: биллинг при
+исполнении смены тарифа занимает ключ сам. Поэтому вставка здесь — с
+on conflict do nothing: повтор не падает, второго эффекта нет, а
+неудачный исход (исключение из fn) ключ не занимает — повтор возможен.
 """
 from __future__ import annotations
+
+import json
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+from core import db
+
+# исходы, при которых операция считается состоявшейся и ключ занимается
+SUCCESS_OUTCOMES = frozenset({"executed", "toggled", "updated"})
+
+
+async def execute(key: str, sub: str, action: str, fn: Callable[[], Awaitable[dict]]) -> dict[str, Any]:
+    """Выполнить fn один раз на ключ; повтор того же ключа — duplicate."""
+    row = db.fetchone("select result from idempotency where key = %s", (key,))
+    if row is not None:
+        stored = dict(row["result"] or {})
+        stored["outcome"] = "duplicate"
+        return stored
+    payload = dict(await fn())
+    if payload.get("outcome") in SUCCESS_OUTCOMES:
+        db.execute(
+            "insert into idempotency(key, sub, action, result) values (%s, %s, %s, %s)"
+            " on conflict (key) do nothing",
+            (key, sub, action, json.dumps(payload, ensure_ascii=False)),
+        )
+    return payload

@@ -2,6 +2,7 @@
 
   POST /api/session                      {"user": "anna"} → открыть сессию
   POST /api/chat                         {"session_id", "message"} → SSE-поток хода
+  POST /api/cards/{pending_id}/decision  {"session_id", "decision": confirmed|rejected}
 
 События SSE хода: plan / card / reply / error / done.
 """
@@ -15,7 +16,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from app import orchestrator, sessions
+from app import cards, orchestrator, sessions
 from core import config
 
 
@@ -87,3 +88,23 @@ async def chat(body: dict):
             runner.cancel()
 
     return StreamingResponse(stream(), media_type="text/event-stream")
+
+
+@app.post("/api/cards/{pending_id}/decision")
+async def card_decision(pending_id: str, body: dict):
+    """Кнопка карточки: decision = confirmed | rejected."""
+    session = sessions.get(body.get("session_id", ""))
+    if session is None:
+        return JSONResponse({"error": "сессия не найдена"}, status_code=400)
+    card = cards.active(session)
+    if card is None or card.pending_id != pending_id:
+        return JSONResponse({"error": "карточка не найдена"}, status_code=404)
+    decision = body.get("decision")
+    if decision == "confirmed":
+        text = await orchestrator.execute_pending(session, card)
+    elif decision == "rejected":
+        cards.settle(session, card, "rejected")
+        text = "Отменено."
+    else:
+        return JSONResponse({"error": "decision должен быть confirmed или rejected"}, status_code=400)
+    return {"ok": True, "reply": text}
