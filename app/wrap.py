@@ -1,14 +1,8 @@
-"""Обёртки MCP-инструментов для агентов: вызов с JWT + учёт трейса + карточки.
+"""Обёртки MCP-инструментов для агентов: вызов с JWT + карточки + аудит tool_calls.
 
-Крючок prepare_*: успешная подготовка ({"ok": true, ..., "view"}) создаёт
-карточку через app/cards.py; модель получает «карточка готова, спроси да/нет».
-
-Субъект sub скрыт от модели: в схему не попадает, в вызов подставляет обёртка
-(session.user.sub). Ошибка MCP-сервера (MCPError с data) — JSON tool-результат
-с подсказками для модели.
-
-TODO(аудит): каждый tool-вызов модели → таблицу tool_calls
-  (trace_id, tool, args — обрезанные, outcome, latency_ms).
+Каждый вызов инструмента моделью пишется в tool_calls: trace_id хода,
+имя, аргументы (обрезанные), исход, задержка. Вызов с кривыми аргументами
+тоже попадает в журнал — исход bad_arguments.
 
 TODO(права): два барьера —
   wrap_tools: фильтровать имена через permissions.visible_tools;
@@ -18,6 +12,7 @@ TODO(права): два барьера —
 from __future__ import annotations
 
 import json
+import time
 
 from agents import FunctionTool
 from agents.run_context import RunContextWrapper
@@ -25,9 +20,30 @@ from mcp.shared.exceptions import MCPError
 
 from app import cards
 from app.sessions import Session
-from core import config
+from core import config, db
 
 CARD_TOOLS = ("prepare_tariff_change", "prepare_toggle_service", "prepare_contacts_update", "create_ticket")
+
+
+def _trunc_json(value, limit: int = 300) -> str:
+    """Аргументы в JSON, обрезанные: в журнале нет простыней."""
+    text = json.dumps(value, ensure_ascii=False)
+    if len(text) <= limit:
+        return text
+    return json.dumps({"truncated": text[:limit]}, ensure_ascii=False)
+
+
+def _log_tool(session: Session, name: str, args, outcome: str, started: float) -> None:
+    """Каждый tool-вызов модели — в tool_calls (учебный стенд: синхронный SQL)."""
+    try:
+        latency_ms = int((time.monotonic() - started) * 1000)
+        db.execute(
+            "insert into tool_calls(trace_id, tool, args, outcome, latency_ms)"
+            " values (%s, %s, %s, %s, %s)",
+            (session.trace_id, name, _trunc_json(args), outcome, latency_ms),
+        )
+    except Exception:  # noqa: BLE001 — журнал не должен ронять вызов
+        pass
 
 
 def _model_schema(session: Session, name: str) -> dict:
@@ -44,9 +60,11 @@ def wrap_mcp_tool(session: Session, name: str) -> FunctionTool:
     """Обёртка одного MCP-инструмента для агента этой сессии."""
 
     async def invoke(ctx: RunContextWrapper, input_json: str) -> str:
+        started = time.monotonic()
         try:
             args = json.loads(input_json) if input_json and input_json.strip() else {}
         except (TypeError, ValueError):
+            _log_tool(session, name, input_json[:300], "bad_arguments", started)
             return json.dumps(
                 {"error": "bad_arguments", "detail": "аргументы — не JSON; повтори вызов по схеме"},
                 ensure_ascii=False,
@@ -58,16 +76,19 @@ def wrap_mcp_tool(session: Session, name: str) -> FunctionTool:
         try:
             result = await session.pool.call(session.pool.resource_of(name), name, args)
         except MCPError as e:
+            _log_tool(session, name, args, f"error:{getattr(e, 'code', '')}", started)
             data = e.data if isinstance(e.data, dict) else {}
             return json.dumps(
                 {"error": getattr(e, "message", "tool_failed")[:60], **data},
                 ensure_ascii=False,
             )
         except Exception as e:  # noqa: BLE001 — сбой сервера становится данными для модели
+            _log_tool(session, name, args, "error", started)
             return json.dumps({"error": "tool_failed", "detail": str(e)[:160]}, ensure_ascii=False)
         # крючок prepare_*: карточка готова — модель просит подтверждение
         if name.startswith("prepare_") and isinstance(result, dict) and result.get("ok") and result.get("view"):
             card = cards.create(session, result["action"], result.get("details", {}), result["view"])
+            _log_tool(session, name, args, "ok", started)
             return json.dumps(
                 {
                     "card_created": True,
@@ -76,6 +97,7 @@ def wrap_mcp_tool(session: Session, name: str) -> FunctionTool:
                 },
                 ensure_ascii=False,
             )
+        _log_tool(session, name, args, "ok", started)
         return json.dumps(result, ensure_ascii=False)
 
     return FunctionTool(

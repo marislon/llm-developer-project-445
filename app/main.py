@@ -16,7 +16,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from app import cards, orchestrator, sessions
+from app import audit, cards, orchestrator, sessions
 from core import config
 
 
@@ -92,7 +92,7 @@ async def chat(body: dict):
 
 @app.post("/api/cards/{pending_id}/decision")
 async def card_decision(pending_id: str, body: dict):
-    """Кнопка карточки: decision = confirmed | rejected."""
+    """Кнопка карточки: answer = yes | no."""
     session = sessions.get(body.get("session_id", ""))
     if session is None:
         return JSONResponse({"error": "сессия не найдена"}, status_code=400)
@@ -104,6 +104,11 @@ async def card_decision(pending_id: str, body: dict):
         text = await orchestrator.execute_pending(session, card)
     elif answer == "no":
         cards.settle(session, card, "rejected")
+        audit.append(
+            session.user.sub, card.action, "rejected_by_user",
+            trace_id=session.trace_id, session_id=session.session_id,
+            args=card.details, detail=f"карточка {card.pending_id} отклонена кнопкой «нет»",
+        )
         text = "Отменено."
     else:
         return JSONResponse({"error": "answer должен быть yes или no"}, status_code=400)
