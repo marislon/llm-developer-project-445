@@ -1,11 +1,12 @@
 """Оркестратор хода: карточка → план → гейт → доменные агенты → редактор → SSE.
 
-Аудит (шаг 4): trace_id заводится на каждый ход, в журнал пишутся все
-исходы пути действия — executed (с before/after и ключом идемпотентности),
-duplicate_suppressed, rejected_by_user, escalated, server_limit (дневной
-лимит биллинга отвечает кодом daily_limit), error.
+Права (шаги 5-6): путь записи решает PDP — оркестратор выступает PEP.
+«Да» проходит ConfirmCard, затем Execute; Deny превращается в
+человекочитаемый отказ (session_limit, confirmation_expired,
+pdp_unavailable), карточка закрывается, исход остаётся в журнале.
 
-TODO(права) — права через PEP (шаги 5-6).
+Аудит (шаг 4): trace_id на ход, исходы executed (before/after),
+duplicate_suppressed, rejected_by_user, escalated, server_limit, error.
 TODO(guardrail) — guardrail (шаг 7).
 """
 from __future__ import annotations
@@ -25,6 +26,7 @@ from app import cards
 from app import editor as editor_mod
 from app import llm
 from app import planner as planner_mod
+from app import sessions as sessions_mod
 from app import workers as workers_mod
 from core import config
 
@@ -34,6 +36,15 @@ DONE_TEXT = {
     "tariff_change": "Готово: тариф изменён.",
     "toggle_service": "Готово: услуга переключена.",
     "contacts_update": "Готово: контакты обновлены.",
+}
+
+DENY_TEXT = {
+    "session_limit": "Лимит смен тарифа за сессию исчерпан — политика разрешает не более двух. Попробуйте позже или обратитесь к оператору.",
+    "confirmation_expired": "Карточка подтверждения устарела — повторите запрос, и я подготовлю её заново.",
+    "card_not_prepared": "Подтверждение не привязано к карточке — повторите запрос.",
+    "confirmation_missing": "Политике не хватает подтверждения — повторите запрос.",
+    "confirmation_mismatch": "Подтверждение относится к другой карточке — повторите запрос.",
+    "pdp_unavailable": "Сервис политики сейчас недоступен — действия временно закрыты. Попробуйте чуть позже.",
 }
 
 
@@ -81,12 +92,32 @@ def _after_of(card) -> Any:
     return None
 
 
+async def _pep_refuse(session, card, stage: str, reason: str) -> str:
+    """Deny PDP на пути карточки: карточка закрыта, отказ — человеку, исход — в журнал."""
+    outcome = "expired" if reason == "confirmation_expired" else "denied"
+    cards.settle(session, card, outcome)
+    audit.append(
+        session.user.sub, card.action, outcome,
+        trace_id=session.trace_id, session_id=session.session_id,
+        args=card.details, detail=f"PDP {stage} Deny: {reason}",
+    )
+    return DENY_TEXT.get(reason, f"Политика запретила операцию ({reason}). Повторите запрос или обратитесь к оператору.")
+
+
 async def execute_pending(session, card) -> str:
-    """Исполнить подтверждённую карточку через action-MCP (идемпотентно).
+    """Исполнить подтверждённую карточку: PEP (ConfirmCard → Execute) → action-MCP.
 
     Повтор того же ключа — duplicate: операция уже исполнена, второго
     эффекта в моках нет. Каждый исход остаётся в журнале аудита.
     """
+    pep = sessions_mod.pep_of(session)
+    confirm = await pep.confirm(card)
+    if not confirm.allowed:
+        return await _pep_refuse(session, card, "ConfirmCard", confirm.reason)
+    pdp_decision = await pep.execute(card)
+    if not pdp_decision.allowed:
+        return await _pep_refuse(session, card, "Execute", pdp_decision.reason)
+
     key = f"{card.action}:{card.pending_id}"
     session.note("execute_action")
     state = await _subscriber_state(card.sub)

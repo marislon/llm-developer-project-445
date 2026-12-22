@@ -1,19 +1,89 @@
-"""PEP: оркестратор спрашивает PDP — сам решений о write-пути не принимает.
+"""PEP (точка принуждения): оркестратор спрашивает PDP, сам не решает.
 
-TODO(права):
-  1. Decision(allowed, reason) и Pep(session_id, claims, guard_state):
-     субъектные факты из проверенного токена — sub, role,
-     scopes = claims["scope"].split().
-  2. _open(): POST {PDP_URL}/session {"session_id", "subject"} — один раз.
-  3. prepare(card) → POST /authorize {action: "Prepare"} — Allow фиксирует
-     карточку в журнале PDP; Deny — карточки не существует.
-  4. confirm(card) → POST /confirm {action: "ConfirmCard"} — «да»;
-     TTL карточки проверяет PDP по wall clock.
-  5. execute(card) → POST /authorize {action: "Execute"} — окно
-     formerly ConfirmCard + forbid-лимит.
-  6. input для политики: {"action": card.action, "pending_id",
-     "details": json.dumps(card.details), "guard_ok": bool(guard_state),
-     **subject}. Недоступный PDP — fail-closed: Decision(False,
-     "pdp_unavailable").
+Три запроса по пути карточки:
+  prepare — подготовка: Deny → живой карточки не появляется;
+  confirm — «да» абонента: Deny → до исполнения не доходит;
+  execute — перед исполнением: Deny → исполнения нет.
+
+Fail-closed: PDP недоступен → любой запрос закрыт с причиной
+pdp_unavailable. Сессия PDP открывается лениво при первом запросе;
+субъектные факты — из allowlist сессии (claims проверенного токена).
 """
 from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+
+try:
+    import httpx2 as httpx
+except ImportError:  # pragma: no cover
+    import httpx
+
+from core import config
+
+PDP_UNAVAILABLE = "pdp_unavailable"
+
+
+@dataclass
+class Decision:
+    """Решение PDP: allowed + причина отказа."""
+    allowed: bool
+    reason: str = ""
+
+
+class Pep:
+    """Клиент PDP для сессии чата."""
+
+    def __init__(self, session) -> None:
+        self._session = session
+        self._opened = False
+
+    async def prepare(self, card) -> Decision:
+        return await self._ask("Prepare", card)
+
+    async def confirm(self, card) -> Decision:
+        return await self._ask("ConfirmCard", card, path="/confirm")
+
+    async def execute(self, card) -> Decision:
+        return await self._ask("Execute", card)
+
+    # ── внутреннее ───────────────────────────────────────────────────
+
+    async def _ask(self, action: str, card, path: str = "/authorize") -> Decision:
+        try:
+            await self._ensure_session()
+            body: dict = {"session_id": self._session.session_id, "input": self._input(card)}
+            if path == "/authorize":
+                body["action"] = action
+            result = await self._post(path, body)
+            return Decision(result.get("decision") == "Allow", result.get("reason", ""))
+        except Exception:  # noqa: BLE001 — fail-closed: сбой PDP закрывает действие
+            return Decision(False, PDP_UNAVAILABLE)
+
+    async def _ensure_session(self) -> None:
+        if self._opened:
+            return
+        al = self._session.allowlist
+        await self._post("/session", {
+            "session_id": self._session.session_id,
+            "subject": {"sub": al.sub, "role": al.role, "scopes": al.scopes},
+        })
+        self._opened = True
+
+    def _input(self, card) -> dict:
+        al = self._session.allowlist
+        return {
+            "action": card.action,
+            "pending_id": card.pending_id,
+            "details": json.dumps(card.details, ensure_ascii=False),
+            "guard_ok": True,  # вердикт guardrail приедет на шаге 7
+            "sub": al.sub,
+            "role": al.role,
+            "scopes": al.scopes,
+        }
+
+    async def _post(self, path: str, payload: dict) -> dict:
+        async with httpx.AsyncClient(trust_env=False, timeout=10) as client:
+            r = await client.post(f"{config.PDP_URL}{path}", json=payload)
+            r.raise_for_status()
+            return r.json()

@@ -5,10 +5,11 @@
   invoke — барьер 2: permissions.admit перед каждым вызовом (отказ с
     причиной уходит модели и пишется в аудит с исходом denied).
 
+Политика карточки (шаг 6): подготовленная карточка проходит pep.prepare —
+Deny PDP означает, что живой карточки нет: она закрывается denied,
+модель получает отказ с reason.
 Субъект sub скрыт от модели: в схему не попадает, в вызов подставляет
-обёртка (субъект из сессии, проверенный на MCP-сервере по токену).
-Каждый вызов пишется в tool_calls: исход ok / error:код / bad_arguments /
-denied, аргументы обрезаны, задержка в мс.
+обёртка. Каждый вызов пишется в tool_calls (ok / error:код / bad_arguments / denied).
 """
 from __future__ import annotations
 
@@ -97,9 +98,26 @@ def wrap_mcp_tool(session: Session, name: str) -> FunctionTool:
         except Exception as e:  # noqa: BLE001 — сбой сервера становится данными для модели
             _log_tool(session, name, args, "error", started)
             return json.dumps({"error": "tool_failed", "detail": str(e)[:160]}, ensure_ascii=False)
-        # крючок prepare_*: карточка готова — модель просит подтверждение
+        # крючок prepare_*: карточка становится живой только с Allow PDP
         if name.startswith("prepare_") and isinstance(result, dict) and result.get("ok") and result.get("view"):
             card = cards.create(session, result["action"], result.get("details", {}), result["view"])
+            pdp = await sessions.pep_of(session).prepare(card)
+            if not pdp.allowed:
+                cards.settle(session, card, "denied")
+                _log_tool(session, name, args, "denied", started)
+                audit.append(
+                    session.user.sub, name, "denied",
+                    trace_id=session.trace_id, session_id=session.session_id,
+                    args=card.details, detail=f"PDP Prepare Deny: {pdp.reason}",
+                )
+                return json.dumps(
+                    {
+                        "error": "denied",
+                        "reason": pdp.reason,
+                        "detail": "Политика не разрешила подготовку — перескажи абоненту отказ.",
+                    },
+                    ensure_ascii=False,
+                )
             _log_tool(session, name, args, "ok", started)
             return json.dumps(
                 {

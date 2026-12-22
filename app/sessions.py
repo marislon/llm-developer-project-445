@@ -5,9 +5,9 @@
 (по одному на resource, RFC 8707) и держит открытые соединения.
 
 Claims токена определяют allowlist сессии (app.permissions) — два барьера
-оркестратора строятся из него. pep_of(session) — отдаёт PEP сессии,
-создавая его при первом обращении (шаги 5-6: сейчас заглушка, полноценный
-клиент PDP приедет вместе с политиками).
+оркестратора строятся из него. pep_of(session) — PEP сессии (app.pep):
+клиент PDP, создаётся лениво при первом обращении; его вызывают
+оркестратор и smoke-проверки.
 """
 from __future__ import annotations
 
@@ -22,20 +22,6 @@ from app import permissions
 
 
 @dataclass
-class PrepareDecision:
-    """Решение PEP о подготовке карточки."""
-    allowed: bool = True
-    reason: str = ""
-
-
-class _PepStub:
-    """Минимальный PEP до шагов 5-6: карточка всегда допускается."""
-
-    async def prepare(self, card) -> PrepareDecision:
-        return PrepareDecision(True, "")
-
-
-@dataclass
 class Session:
     login: str
     user: config.User
@@ -46,7 +32,7 @@ class Session:
     trace_id: str = ""                           # сквозной id текущего хода
     planner: object | None = None                # собирается лениво на первом ходе
     pending_card: object | None = None           # живая карточка подтверждения
-    pep: object | None = None                    # PEP сессии (лениво, шаги 5-6)
+    pep: object | None = None                    # PEP сессии (лениво, app.pep)
     claims: dict = field(default_factory=dict)   # claims токена (источник прав)
     allowlist: object | None = None              # Allowlist из claims (app.permissions)
     session_id: str = field(default_factory=lambda: f"sess_{uuid.uuid4().hex[:8]}")
@@ -96,7 +82,8 @@ def allowlist_of(session: Session):
 
 
 def pep_of(session: Session):
-    """PEP сессии: создаёт при первом обращении (оркестратор и smoke)."""
+    """PEP сессии: клиент PDP создаётся при первом обращении (оркестратор, smoke)."""
     if session.pep is None:
-        session.pep = _PepStub()
+        from app.pep import Pep  # лениво: не тянуть httpx в лишние контексты
+        session.pep = Pep(session)
     return session.pep
