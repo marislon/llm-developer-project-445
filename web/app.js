@@ -132,5 +132,7 @@ $('form').onsubmit = e => {
   $('text').value = '';
   send(text);
 };
-$('user').onchange = () => { location.reload(); };
+const userSel = $('user');
+userSel.value = localStorage.getItem('chat-user') || userSel.value;
+userSel.onchange = () => { localStorage.setItem('chat-user', userSel.value); location.reload(); };
 if (sessionId === null) openSession();

@@ -16,7 +16,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from app import audit, cards, orchestrator, sessions
+from app import audit, cards, orchestrator, permissions, sessions
 from core import config
 
 
@@ -51,7 +51,10 @@ async def open_session(body: dict):
         "session_id": session.session_id,
         "name": session.user.name,
         "role": session.user.role,
-        "visible_tools": session.pool.tool_names(),
+        # видимые инструменты — из allowlist сессии (барьер 1), не весь пул
+        "visible_tools": permissions.visible_tools(
+            sessions.allowlist_of(session), session.pool.tool_names()
+        ),
     }
 
 

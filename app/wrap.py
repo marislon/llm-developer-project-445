@@ -1,13 +1,14 @@
-"""Обёртки MCP-инструментов для агентов: вызов с JWT + карточки + аудит tool_calls.
+"""Обёртки MCP-инструментов для агентов: JWT + барьеры + карточки + аудит.
 
-Каждый вызов инструмента моделью пишется в tool_calls: trace_id хода,
-имя, аргументы (обрезанные), исход, задержка. Вызов с кривыми аргументами
-тоже попадает в журнал — исход bad_arguments.
+Два барьера прав:
+  wrap_tools — барьер 1: только инструменты из permissions.visible_tools;
+  invoke — барьер 2: permissions.admit перед каждым вызовом (отказ с
+    причиной уходит модели и пишется в аудит с исходом denied).
 
-TODO(права): два барьера —
-  wrap_tools: фильтровать имена через permissions.visible_tools;
-  invoke: permissions.admit(session.allowlist, name, args) перед вызовом;
-  подготовленную карточку проводить через pep.prepare.
+Субъект sub скрыт от модели: в схему не попадает, в вызов подставляет
+обёртка (субъект из сессии, проверенный на MCP-сервере по токену).
+Каждый вызов пишется в tool_calls: исход ok / error:код / bad_arguments /
+denied, аргументы обрезаны, задержка в мс.
 """
 from __future__ import annotations
 
@@ -18,7 +19,7 @@ from agents import FunctionTool
 from agents.run_context import RunContextWrapper
 from mcp.shared.exceptions import MCPError
 
-from app import cards
+from app import audit, cards, permissions, sessions
 from app.sessions import Session
 from core import config, db
 
@@ -69,6 +70,17 @@ def wrap_mcp_tool(session: Session, name: str) -> FunctionTool:
                 {"error": "bad_arguments", "detail": "аргументы — не JSON; повтори вызов по схеме"},
                 ensure_ascii=False,
             )
+        # барьер 2: допуск «субъект, операция, объект» в момент вызова —
+        # до подстановки субъекта, чтобы чужой ключ идентичности не прошёл
+        decision = permissions.admit(sessions.allowlist_of(session), name, args)
+        if not decision.allowed:
+            _log_tool(session, name, args, "denied", started)
+            audit.append(
+                session.user.sub, name, "denied",
+                trace_id=session.trace_id, session_id=session.session_id,
+                args=args, detail=decision.reason,
+            )
+            return json.dumps({"error": "denied", "reason": decision.reason}, ensure_ascii=False)
         # субъект вызова — из сессии, не из аргументов модели
         if name in CARD_TOOLS and "sub" not in args:
             args["sub"] = session.user.sub
@@ -109,6 +121,7 @@ def wrap_mcp_tool(session: Session, name: str) -> FunctionTool:
 
 
 def wrap_tools(session: Session, names: list[str]) -> list[FunctionTool]:
-    """Собрать обёртки для перечня имён (какие имена давать — решает код)."""
+    """Барьер 1: собрать обёртки только для видимых сессии инструментов."""
     known = set(session.pool.tool_names())
-    return [wrap_mcp_tool(session, n) for n in names if n in known]
+    allowed = permissions.visible_tools(sessions.allowlist_of(session), list(names))
+    return [wrap_mcp_tool(session, n) for n in allowed if n in known]

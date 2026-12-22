@@ -4,9 +4,10 @@
 доверенный клиент — выпускает у издателя токены для всех MCP-серверов
 (по одному на resource, RFC 8707) и держит открытые соединения.
 
-pep_of(session) — отдаёт PEP сессии, создавая его при первом обращении
-(зовут оркестратор и smoke G=3). Шаг 4: заглушка — prepare всегда
-разрешает; шаги 5-6: полноценный клиент PDP.
+Claims токена определяют allowlist сессии (app.permissions) — два барьера
+оркестратора строятся из него. pep_of(session) — отдаёт PEP сессии,
+создавая его при первом обращении (шаги 5-6: сейчас заглушка, полноценный
+клиент PDP приедет вместе с политиками).
 """
 from __future__ import annotations
 
@@ -16,6 +17,8 @@ from dataclasses import dataclass, field
 from core import config, db
 from core.mcpclient import McpPool
 from core.tokens import Tokens
+
+from app import permissions
 
 
 @dataclass
@@ -44,6 +47,8 @@ class Session:
     planner: object | None = None                # собирается лениво на первом ходе
     pending_card: object | None = None           # живая карточка подтверждения
     pep: object | None = None                    # PEP сессии (лениво, шаги 5-6)
+    claims: dict = field(default_factory=dict)   # claims токена (источник прав)
+    allowlist: object | None = None              # Allowlist из claims (app.permissions)
     session_id: str = field(default_factory=lambda: f"sess_{uuid.uuid4().hex[:8]}")
 
     def note(self, tool: str) -> None:
@@ -63,6 +68,9 @@ async def open_session(login: str) -> Session:
     await pool.connect()
 
     session = Session(login=login, user=user, tokens=tokens, pool=pool)
+    # права сессии — из claims выпущенного токена, не из конфига
+    session.claims = await tokens.claims("crm")
+    session.allowlist = permissions.allowlist_from_claims(session.claims)
     db.execute(
         "insert into sessions(session_id, login, sub) values (%s, %s, %s)",
         (session.session_id, login, user.sub),
@@ -73,6 +81,18 @@ async def open_session(login: str) -> Session:
 
 def get(session_id: str) -> Session | None:
     return SESSIONS.get(session_id)
+
+
+def allowlist_of(session: Session):
+    """Allowlist сессии; страховка для сессий, собранных не через open_session."""
+    if session.allowlist is None:
+        claims = session.claims or {
+            "sub": session.user.sub,
+            "role": session.user.role,
+            "scope": " ".join(session.user.scopes),
+        }
+        session.allowlist = permissions.allowlist_from_claims(claims)
+    return session.allowlist
 
 
 def pep_of(session: Session):
