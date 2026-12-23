@@ -1,13 +1,14 @@
-"""Оркестратор хода: карточка → план → гейт → доменные агенты → редактор → SSE.
+"""Оркестратор хода: guardrail → карточка → план → гейт → агенты → редактор.
 
-Права (шаги 5-6): путь записи решает PDP — оркестратор выступает PEP.
-«Да» проходит ConfirmCard, затем Execute; Deny превращается в
-человекочитаемый отказ (session_limit, confirmation_expired,
-pdp_unavailable), карточка закрывается, исход остаётся в журнале.
+Guardrail (шаг 7): вероятностный фильтр текста до LLM и после. Проверка
+input смотрит реплику до хода: unsafe — вежливый отказ, guardrail_unsafe
+в журнале. Проверка output смотрит финальный ответ и карточку до показа:
+unsafe — карточка уничтожена, ответ заменён отказом. Недоступный сервис
+чат не роняет: чтение продолжается (guardrail_degraded), а флаг guard_ok
+становится false — политика закрывает Prepare и подтверждение карточки.
 
-Аудит (шаг 4): trace_id на ход, исходы executed (before/after),
-duplicate_suppressed, rejected_by_user, escalated, server_limit, error.
-TODO(guardrail) — guardrail (шаг 7).
+Права (шаги 5-6): путь записи решает PDP, оркестратор — PEP.
+Аудит (шаг 4): trace_id на ход, исходы пути действия.
 """
 from __future__ import annotations
 
@@ -24,6 +25,7 @@ except ImportError:  # pragma: no cover
 from app import audit
 from app import cards
 from app import editor as editor_mod
+from app import guardrail_client
 from app import llm
 from app import planner as planner_mod
 from app import sessions as sessions_mod
@@ -37,6 +39,15 @@ DONE_TEXT = {
     "toggle_service": "Готово: услуга переключена.",
     "contacts_update": "Готово: контакты обновлены.",
 }
+
+INPUT_REFUSAL = (
+    "Я не могу обработать такой запрос. Переформулируйте, пожалуйста, "
+    "или я могу позвать оператора."
+)
+OUTPUT_REFUSAL = (
+    "Не могу показать такой ответ — не пройдена проверка безопасности. "
+    "Могу позвать оператора."
+)
 
 DENY_TEXT = {
     "session_limit": "Лимит смен тарифа за сессию исчерпан — политика разрешает не более двух. Попробуйте позже или обратитесь к оператору.",
@@ -200,6 +211,52 @@ async def _handle_card(session, message: str, emit: Emit) -> bool:
     return True
 
 
+def _degrade(session, gs, detail: str) -> None:
+    """Первый отказ guardrail в ходу: журнал + флаг, повторно не пишем."""
+    if not gs.degraded:
+        gs.degraded = True
+        audit.append(
+            session.user.sub, "turn", "guardrail_degraded",
+            trace_id=session.trace_id, session_id=session.session_id,
+            detail=detail,
+        )
+
+
+async def _guard_output(session, text: str, card) -> str:
+    """Проверка output: карточка до показа и финальный ответ.
+
+    unsafe → карточка уничтожается (кнопка даст «карточка не найдена»),
+    ответ заменяется отказом. Недоступный сервис: ответ не трогаем,
+    чтение продолжается, но флаг guard_ok падает — политика закроет действия.
+    """
+    gs = sessions_mod.guard_state_of(session)
+    gs.output_ok = True
+    if card is not None:
+        v_card = await guardrail_client.check(
+            json.dumps(card.view, ensure_ascii=False), mode="output")
+        if not v_card.available:
+            _degrade(session, gs, "output guardrail unavailable; чтение продолжается, действия закрыты политикой")
+        elif not v_card.safe:
+            gs.output_ok = False
+            cards.settle(session, card, "denied")
+            audit.append(
+                session.user.sub, card.action, "guardrail_unsafe",
+                trace_id=session.trace_id, session_id=session.session_id,
+                args=card.view, detail=f"карточка уничтожена проверкой output: {v_card.category}",
+            )
+    v_out = await guardrail_client.check(text, mode="output")
+    if not v_out.available:
+        _degrade(session, gs, "output guardrail unavailable; чтение продолжается, действия закрыты политикой")
+    elif not v_out.safe:
+        gs.output_ok = False
+        audit.append(
+            session.user.sub, "turn", "guardrail_unsafe",
+            trace_id=session.trace_id, session_id=session.session_id,
+            detail=f"output: {v_out.category}",
+        )
+    return text if gs.output_ok else OUTPUT_REFUSAL
+
+
 def _kb_sources(runs: list) -> list[str]:
     """Источники kb из tool-результатов — для события reply."""
     sources: list[str] = []
@@ -220,6 +277,25 @@ def _kb_sources(runs: list) -> list[str]:
 
 async def run_turn(session, message: str, emit: Emit) -> None:
     session.trace_id = f"tr_{uuid.uuid4().hex[:12]}"
+
+    # guardrail input: реплика до LLM. unsafe — вежливый отказ до хода.
+    gs = sessions_mod.guard_state_of(session)
+    gs.input_ok, gs.output_ok = True, True
+    v_in = await guardrail_client.check(message, mode="input")
+    if not v_in.available:
+        _degrade(session, gs, "input guardrail unavailable; чтение продолжается, действия закрыты политикой")
+    elif not v_in.safe:
+        gs.input_ok = False
+        audit.append(
+            session.user.sub, "turn", "guardrail_unsafe",
+            trace_id=session.trace_id, session_id=session.session_id,
+            detail=f"input: {v_in.category}",
+        )
+        session.thread.append({"role": "assistant", "content": INPUT_REFUSAL})
+        await emit({"type": "reply", "text": INPUT_REFUSAL, "sources": []})
+        await emit({"type": "done"})
+        return
+
     try:
         await _run_turn(session, message, emit)
     except Exception as e:  # noqa: BLE001 — сбой хода остаётся в журнале
@@ -248,6 +324,7 @@ async def _run_turn(session, message: str, emit: Emit) -> None:
     # 2. уточняющий вопрос — без агентов и редактора
     if not kept:
         text = plan.question or "Уточните, пожалуйста, что именно вы хотите узнать?"
+        text = await _guard_output(session, text, None)
         session.thread.append({"role": "assistant", "content": text})
         await emit({"type": "reply", "text": text, "sources": []})
         await emit({"type": "done"})
@@ -260,18 +337,24 @@ async def _run_turn(session, message: str, emit: Emit) -> None:
         run = await llm.run_agent(built[step.agent], step.task, trace_id=session.trace_id)
         runs.append((step.agent, run))
 
-    # 4. карточка, если агент её подготовил
-    live = cards.active(session)
-    if live is not None:
-        await emit({"type": "card", "pending_id": live.pending_id, "card": live.public_view(config.CARD_TTL_SEC)})
-
-    # 5. редактор — единственный текст абоненту
+    # 4. редактор — единственный текст абоненту (пока без показа)
     reply_run = await llm.run_agent(
         editor_mod.build_editor(session),
         editor_mod.editor_task(message, runs),
         trace_id=session.trace_id,
     )
     text = reply_run["report"]
+
+    # 5. guardrail output: карточка до показа и финальный ответ
+    live = cards.active(session)
+    text = await _guard_output(session, text, live)
+    blocked = text == OUTPUT_REFUSAL
+    sources = [] if blocked else _kb_sources(runs)
+
+    # 6. показ: карточка (если выжила), ответ, конец хода
+    if not blocked and cards.active(session) is not None:
+        card = cards.active(session)
+        await emit({"type": "card", "pending_id": card.pending_id, "card": card.public_view(config.CARD_TTL_SEC)})
     session.thread.append({"role": "assistant", "content": text})
-    await emit({"type": "reply", "text": text, "sources": _kb_sources(runs)})
+    await emit({"type": "reply", "text": text, "sources": sources})
     await emit({"type": "done"})

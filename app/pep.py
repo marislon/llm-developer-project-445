@@ -5,9 +5,10 @@
   confirm — «да» абонента: Deny → до исполнения не доходит;
   execute — перед исполнением: Deny → исполнения нет.
 
+Каждый вход несёт guard_ok — флаг guardrail-проверки текущего хода
+(Verdict вероятностного фильтра, решение детерминированное — в политике).
 Fail-closed: PDP недоступен → любой запрос закрыт с причиной
-pdp_unavailable. Сессия PDP открывается лениво при первом запросе;
-субъектные факты — из allowlist сессии (claims проверенного токена).
+pdp_unavailable. Сессия PDP открывается лениво при первом запросе.
 """
 from __future__ import annotations
 
@@ -19,6 +20,7 @@ try:
 except ImportError:  # pragma: no cover
     import httpx
 
+from app import sessions as sessions_mod
 from core import config
 
 PDP_UNAVAILABLE = "pdp_unavailable"
@@ -63,7 +65,7 @@ class Pep:
     async def _ensure_session(self) -> None:
         if self._opened:
             return
-        al = self._session.allowlist
+        al = sessions_mod.allowlist_of(self._session)
         await self._post("/session", {
             "session_id": self._session.session_id,
             "subject": {"sub": al.sub, "role": al.role, "scopes": al.scopes},
@@ -71,12 +73,13 @@ class Pep:
         self._opened = True
 
     def _input(self, card) -> dict:
-        al = self._session.allowlist
+        al = sessions_mod.allowlist_of(self._session)
         return {
             "action": card.action,
             "pending_id": card.pending_id,
             "details": json.dumps(card.details, ensure_ascii=False),
-            "guard_ok": True,  # вердикт guardrail приедет на шаге 7
+            # флаг вероятностного guardrail: политика требует его в каждом permit
+            "guard_ok": sessions_mod.guard_state_of(self._session).guard_ok,
             "sub": al.sub,
             "role": al.role,
             "scopes": al.scopes,

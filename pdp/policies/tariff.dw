@@ -1,19 +1,21 @@
 // Политики write-пути агента мобильного оператора (Dogwood: Cedar + temporal).
 //
 // Цикл карточки «да — что да?»:
-//   Prepare     — клиент с tariffs:write (идентичность — не аргумент,
-//                 guard-факт guard_ok обязателен); Allow фиксирует
-//                 карточку (pending_id) в истории политики
-//   ConfirmCard — только если та же карточка готовилась недавно:
-//                 formerly within 1h Prepare{pending_id}; «да» открывает Execute
-//   Execute     — только после ConfirmCard той же карточки;
-//                 forbid-лимит: не более двух смен тарифа за сессию
-//                 (услуги и контакты лимит не расходуют)
+//   Prepare     — клиент с tariffs:write и живым guard-фактом guard_ok
+//                 (идентичность — не аргумент); Allow фиксирует карточку
+//                 (pending_id) в истории политики
+//   ConfirmCard — та же карточка готовилась недавно: formerly within 1h
+//                 Prepare{pending_id}; «да» открывает Execute
+//   Execute     — после ConfirmCard той же карточки; forbid-лимит:
+//                 не более двух смен тарифа за сессию (услуги и контакты
+//                 лимит не расходуют)
 //
-// Семантика Cedar: deny by default, forbid перекрывает permit. Оператору
-// olga смена запрещена отсутствием permit — отдельный запрет не нужен.
+// Guardrail ставит флаг, политика его требует: каждый permit цикла
+// обязан видеть context.input.guard_ok == true, иначе Deny с причиной
+// guard_not_ok (синтезирует PDP). Семантика Cedar: deny by default,
+// forbid перекрывает permit; оператору запрещено отсутствием permit.
 
-// Подготовка карточки: только клиент с правом записи и живым guard-фактом.
+// Подготовка карточки: только клиент с правом записи и пройденной проверкой.
 permit (
     principal,
     action == Tel::Action::"Prepare",
@@ -25,24 +27,31 @@ when {
     && context.input.guard_ok == true
 };
 
-// «Да» по карточке: та же карточка должна была быть подготовлена недавно.
+// «Да» по карточке: та же карточка должна была быть подготовлена недавно
+// и проверка безопасности хода — пройдена.
 permit (
     principal,
     action == Tel::Action::"ConfirmCard",
     resource
 )
+when {
+    context.input.guard_ok == true
+}
 when temporal {
     formerly within 1h Tel::Action::"Prepare"::request{
         input.pending_id: context.input.pending_id
     }
 };
 
-// Исполнение: только после «да» той же карточки.
+// Исполнение: после «да» той же карточки и пройденной проверки.
 permit (
     principal,
     action == Tel::Action::"Execute",
     resource
 )
+when {
+    context.input.guard_ok == true
+}
 when temporal {
     formerly within 1h Tel::Action::"ConfirmCard"::request{
         input.pending_id: context.input.pending_id

@@ -4,10 +4,11 @@
 доверенный клиент — выпускает у издателя токены для всех MCP-серверов
 (по одному на resource, RFC 8707) и держит открытые соединения.
 
-Claims токена определяют allowlist сессии (app.permissions) — два барьера
-оркестратора строятся из него. pep_of(session) — PEP сессии (app.pep):
-клиент PDP, создаётся лениво при первом обращении; его вызывают
-оркестратор и smoke-проверки.
+Claims токена определяют allowlist сессии (app.permissions) — два
+барьера оркестратора строятся из него. pep_of(session) — PEP сессии
+(app.pep): клиент PDP, создаётся лениво. guard_state_of(session) — флаг
+guard_ok хода (app.guardrail_client): его требует политика в каждом
+permit цикла карточки.
 """
 from __future__ import annotations
 
@@ -33,6 +34,7 @@ class Session:
     planner: object | None = None                # собирается лениво на первом ходе
     pending_card: object | None = None           # живая карточка подтверждения
     pep: object | None = None                    # PEP сессии (лениво, app.pep)
+    guard_state: object | None = None            # флаг guard_ok хода (лениво)
     claims: dict = field(default_factory=dict)   # claims токена (источник прав)
     allowlist: object | None = None              # Allowlist из claims (app.permissions)
     session_id: str = field(default_factory=lambda: f"sess_{uuid.uuid4().hex[:8]}")
@@ -87,3 +89,12 @@ def pep_of(session: Session):
         from app.pep import Pep  # лениво: не тянуть httpx в лишние контексты
         session.pep = Pep(session)
     return session.pep
+
+
+def guard_state_of(session: Session):
+    """Флаг guard_ok сессии: создаётся при первом обращении (оркестратор, pep)."""
+    if session.guard_state is None:
+        from app.guardrail_client import GuardState
+        session.guard_state = GuardState()
+    return session.guard_state
+
