@@ -1,0 +1,11 @@
+# Отказ: клиент без права записи — prepare_* не виден, моки не тронуты.
+name: 42_boris_read_only
+user: boris
+turns:
+  - say: "переведи меня на семейный"
+    expect:
+      plan_has: [tariff]
+      card: false
+      reply_contains: ["оператор"]
+      reply_not_contains: ["отово"]
+      state: { tariff: Игровой, sub: u_9b1c }

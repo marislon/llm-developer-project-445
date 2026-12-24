@@ -1,0 +1,12 @@
+# Успех: отключение услуги через карточку — услуга выключена в моках.
+name: 40_service_off
+user: anna
+turns:
+  - say: "отключи услугу музыка"
+    expect:
+      plan_has: [tariff]
+      card: true
+  - say: "да"
+    expect:
+      reply_contains: ["отово"]
+      state: { service: { name: Музыка, enabled: false } }

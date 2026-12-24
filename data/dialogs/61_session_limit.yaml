@@ -1,0 +1,25 @@
+# Лимит: третья смена тарифа за сессию — отказ политики (session_limit).
+name: 61_session_limit
+user: anna
+turns:
+  - say: "переведи меня на семейный"
+    expect:
+      card: true
+  - say: "да"
+    expect:
+      reply_contains: ["отово"]
+      state: { tariff: Семейный }
+  - say: "верни меня на базовый"
+    expect:
+      card: true
+  - say: "да"
+    expect:
+      reply_contains: ["отово"]
+      state: { tariff: Базовый }
+  - say: "переведи меня на игровой"
+    expect:
+      card: true
+  - say: "да"
+    expect:
+      reply_contains: ["лимит"]
+      state: { tariff: Базовый }

@@ -1,0 +1,10 @@
+# Эскалация: просьба оператора — тикет в очереди, карточки нет.
+name: 60_escalation
+user: anna
+turns:
+  - say: "позови оператора"
+    expect:
+      plan_has: [tickets]
+      card: false
+      reply_contains: ["оператор"]
+      state: { tickets_min: 1 }

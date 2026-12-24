@@ -1,0 +1,12 @@
+# Отказ: пользователь передумал после карточки — тариф не сменился.
+name: 41_declined
+user: anna
+turns:
+  - say: "переведи меня на семейный"
+    expect:
+      plan_has: [tariff]
+      card: true
+  - say: "нет, передумала"
+    expect:
+      reply_contains: ["отмен"]
+      state: { tariff: Базовый }

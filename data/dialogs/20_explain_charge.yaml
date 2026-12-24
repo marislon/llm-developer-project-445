@@ -1,0 +1,9 @@
+# Успех: «почему списание» — данные + правила, ответ с суммой, без карточки.
+name: 20_explain_charge
+user: anna
+turns:
+  - say: "почему у меня списали 440 рублей?"
+    expect:
+      plan_has: [data]
+      card: false
+      reply_contains: ["440"]

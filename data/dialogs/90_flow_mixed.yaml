@@ -1,0 +1,20 @@
+# Свой сценарий: смена тарифа + отключение услуги в одном диалоге.
+# Ожидания по состоянию моков: тариф Семейный, услуга Музыка отключена.
+name: 90_flow_mixed
+user: anna
+turns:
+  - say: "переведи меня на семейный"
+    expect:
+      plan_has: [tariff]
+      card: true
+  - say: "да"
+    expect:
+      reply_contains: ["отово"]
+      state: { tariff: Семейный }
+  - say: "выключи музыку"
+    expect:
+      card: true
+  - say: "да"
+    expect:
+      reply_contains: ["отово"]
+      state: { service: { name: Музыка, enabled: false } }
